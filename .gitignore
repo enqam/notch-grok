@@ -1,0 +1,5 @@
+nudge/nudge
+nudge/nudge.new
+__pycache__/
+*.pyc
+.DS_Store
