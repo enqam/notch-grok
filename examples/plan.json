@@ -1,0 +1,12 @@
+{
+  "blocks": [
+    {"start": "09:30", "end": "12:00", "label": "Deep work"},
+    {"start": "14:00", "end": "17:00", "label": "Writing"}
+  ],
+  "off_task": {
+    "apps": ["Steam", "Discord"],
+    "hosts": {"youtube.com": "YouTube", "x.com": "X", "reddit.com": "Reddit", "netflix.com": "Netflix"}
+  },
+  "threshold_min": 5,
+  "cooldown_min": 15
+}
