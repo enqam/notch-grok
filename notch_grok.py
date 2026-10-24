@@ -5,7 +5,8 @@
     python3 notch_grok.py spend
 
 The watcher decides when to speak and writes a plain draft from the facts; Grok (xAI Responses API) rewrites it.
-No XAI_API_KEY, an error, or a spent budget: the plain draft is shown.
+Guards drop a rewrite that overflows the card or uses a number the facts do not contain. No XAI_API_KEY,
+an error, a failed guard or a spent budget: the plain draft is shown.
 
 Env: XAI_API_KEY, NOTCH_GROK_MODEL (grok-4.20-0309-non-reasoning), NOTCH_GROK_EFFORT (none),
      NOTCH_GROK_DAY_USD (0.08), NOTCH_GROK_MONTH_USD (2.50), NOTCH_GROK_HOME (~/.notch-grok)
@@ -116,6 +117,18 @@ def grok(user_msg):
     return o["title"].strip(), o["text"].strip(), usd, sec
 
 
+def check(facts, draft_title, draft_text, title, text):
+    """Guards on a rewrite. Returns the reason it fails, or '' when it may be shown."""
+    if not title or not text:
+        return "empty"
+    if len(title) > 70 or len(text) > 160:
+        return "too long for the card"
+    grounded = set(re.findall(r"\d+", f"{facts} {draft_title} {draft_text}"))
+    invented = [n for n in re.findall(r"\d+", f"{title} {text}") if n not in grounded]
+    if invented:
+        return f"number not in the facts: {', '.join(invented)}"
+    return ""
+
 def voice(facts, draft_title, draft_text):
     """Grok's words for a callout the watcher already decided to show, or the plain draft.
     -> (title, text, by) where by names who wrote the words."""
@@ -137,7 +150,9 @@ Write the pop-up from scratch in your own voice."""
     except Exception as e:
         log(f"voice: {MODEL} failed ({type(e).__name__}: {e}), plain draft")
         return draft_title, draft_text, ""
-    if not title or not text:
+    why = check(facts, draft_title, draft_text, title, text)
+    if why:
+        log(f"voice: {MODEL} rejected ({why}): {title!r} / {text!r}; plain draft")
         return draft_title, draft_text, ""
     log(f"voice: {MODEL} {sec:.1f}s ${usd:.4f}")
     return title, text, "Grok " + MODEL.split("-")[1]
