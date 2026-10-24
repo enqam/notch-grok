@@ -104,7 +104,8 @@ let positive = hex(0x3FC07A)
 let surface = hex(0x161616), edge = hex(0x2C2C2C)
 let ink = hex(0xFFFFFF), bodyInk = hex(0xE4E4E4), muted = hex(0xB4B4B4), faint = hex(0x949494)
 let redField = hex(0xB0131A), blackField = hex(0x0B0B0B)
-let lead: String = strikes > 3 ? "Strike \(strikes)" : strikes > 0 ? "Strike \(strikes) of 3" : ""
+// --lead/--meta: a card about something else (the morning recap of last night) names itself instead of a strike.
+let lead: String = !arg("lead").isEmpty ? arg("lead") : strikes > 3 ? "Strike \(strikes)" : strikes > 0 ? "Strike \(strikes) of 3" : ""
 
 func font(_ size: CGFloat, _ w: NSFont.Weight, tab: Bool = false) -> NSFont {
     tab ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: w) : NSFont.systemFont(ofSize: size, weight: w)
@@ -130,7 +131,8 @@ func measure(_ a: NSAttributedString, _ w: CGFloat) -> CGFloat {
 
 // MARK: --stats
 
-struct Stat { let label: String; let big: String; let small: String; let frac: Double? }
+// Label=Value. "3/8" → "3 of 8" + bar + "5 to go"; "75%" → bar; "@2026-10-26T08:30" (or @unix) → live countdown.
+struct Stat { let label: String; let big: String; let small: String; let frac: Double?; let left: String?; let target: Date? }
 
 func match(_ pattern: String, _ s: String) -> [String]? {
     guard let re = try? NSRegularExpression(pattern: pattern),
@@ -139,21 +141,47 @@ func match(_ pattern: String, _ s: String) -> [String]? {
 }
 
 func num(_ s: String) -> Double? { Double(s.replacingOccurrences(of: ",", with: ".")) }
+func numText(_ d: Double) -> String { d == d.rounded() ? String(Int(d)) : String(format: "%.1f", d) }
+
+func parseTarget(_ s: String) -> Date? {
+    if let u = Double(s) { return Date(timeIntervalSince1970: u) }
+    for fmt in ["yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm"] {
+        let f = DateFormatter(); f.dateFormat = fmt; f.locale = Locale(identifier: "en_US_POSIX")
+        if let d = f.date(from: s) { return d }
+    }
+    return nil
+}
+
+// Countdown as (number, unit) pairs: 3d 8h 04m (12s).
+func countdown(_ to: Date, seconds: Bool) -> [(String, String)] {
+    let t = max(0, Int(to.timeIntervalSinceNow))
+    let d = t / 86400, h = t % 86400 / 3600, m = t % 3600 / 60, s = t % 60
+    var out: [(String, String)] = []
+    if d > 0 { out.append((String(d), "d")) }
+    if d > 0 || h > 0 { out.append((String(h), "h")) }
+    out.append((out.isEmpty ? String(m) : String(format: "%02d", m), "m"))
+    if seconds { out.append((String(format: "%02d", s), "s")) }
+    return out
+}
 
 let stats: [Stat] = clean(arg("stats")).split(separator: "|").compactMap { part in
     let kv = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
     guard kv.count == 2, !kv[1].isEmpty else { return nil }
     let (label, v) = (kv[0], kv[1])
+    if v.hasPrefix("@"), let d = parseTarget(String(v.dropFirst())) {
+        return Stat(label: label, big: "", small: "", frac: nil, left: nil, target: d)
+    }
     if let m = match(#"^(\d+(?:[.,]\d+)?)\s*/\s*(\d+(?:[.,]\d+)?)\s*(.*)$"#, v), let a = num(m[1]), let b = num(m[2]), b > 0 {
-        return Stat(label: label, big: m[1], small: " / " + m[2] + (m[3].isEmpty ? "" : " " + m[3]), frac: a / b)
+        return Stat(label: label, big: m[1], small: " of " + m[2] + (m[3].isEmpty ? "" : " " + m[3]), frac: a / b,
+                    left: a >= b ? "Done" : "\(numText(b - a)) to go", target: nil)
     }
     if let m = match(#"^(\d+(?:[.,]\d+)?)\s*%$"#, v), let a = num(m[1]) {
-        return Stat(label: label, big: m[1], small: "%", frac: a / 100)
+        return Stat(label: label, big: m[1], small: "%", frac: a / 100, left: a >= 100 ? "Done" : "\(numText(100 - a))% to go", target: nil)
     }
     if let m = match(#"^([-+]?\d+(?:[.,]\d+)?)\s+(\S.*)$"#, v) {
-        return Stat(label: label, big: m[1], small: " " + m[2], frac: nil)
+        return Stat(label: label, big: m[1], small: " " + m[2], frac: nil, left: nil, target: nil)
     }
-    return Stat(label: label, big: v, small: "", frac: nil)
+    return Stat(label: label, big: v, small: "", frac: nil, left: nil, target: nil)
 }
 
 // MARK: views
@@ -190,23 +218,45 @@ final class Panel: Flip {
 }
 
 // The numbers: one strip, label over value, cells split by 1px dividers. No tiles, no icons.
+// A fraction reads as "3 of 8", a bar, and what's left in words ("5 to go").
 struct StripStyle {
     let label, value, gap, bar, rowTop: CGFloat
     let labelColor, unitColor, valueColor, divider, track, data: NSColor
+    var seconds = false
 }
 
 final class Strip: Flip {
     let s: StripStyle
     var perRow = 1, rowH: CGFloat = 0, anyBar = false
+    var timer: Timer?
     init(_ s: StripStyle) { self.s = s; super.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidMoveToWindow() {  // live countdowns tick
+        guard window != nil, timer == nil, stats.contains(where: { $0.target != nil }) else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.needsDisplay = true }
+    }
 
     func cellW(_ n: Int, _ w: CGFloat) -> CGFloat { w / CGFloat(n) }
     func inner(_ n: Int, _ w: CGFloat) -> CGFloat { cellW(n, w) - (n > 2 ? 2 * s.gap : s.gap) }
     func labelAttr(_ st: Stat) -> NSMutableAttributedString { styled(st.label, s.label, .medium, s.labelColor, line: 1.1) }
+    func captionH() -> CGFloat { ceil(styled("5 to go", s.label, .semibold).size().height) }
     func valueAttr(_ st: Stat, _ size: CGFloat) -> NSMutableAttributedString {
+        let unit = max(11, size * 0.5)
+        if let t = st.target {
+            let a = NSMutableAttributedString()
+            for (i, (n, u)) in countdown(t, seconds: s.seconds).enumerated() {
+                a.append(styled((i > 0 ? " " : "") + n, size, .semibold, s.valueColor, kern: -size * 0.02, tab: true))
+                a.append(styled(u, unit, .medium, s.unitColor, tab: true))
+            }
+            return a
+        }
         let a = styled(st.big, size, .semibold, s.valueColor, kern: -size * 0.02, tab: true)
-        if !st.small.isEmpty { a.append(styled(st.small, max(11, size * 0.5), .regular, s.unitColor, tab: true)) }
+        if !st.small.isEmpty {
+            let frac = st.frac != nil  // "of 8" stays readable: it's half the message
+            a.append(styled(st.small, frac ? max(12, size * 0.58) : unit, frac ? .semibold : .regular,
+                            frac ? s.valueColor.withAlphaComponent(0.72) : s.unitColor, tab: true))
+        }
         return a
     }
     func fittedValue(_ st: Stat, _ w: CGFloat) -> NSMutableAttributedString {
@@ -227,7 +277,8 @@ final class Strip: Flip {
         let two = measure(styled("A\nA", s.label, .medium, line: 1.1), 100)
         let lh = stats.map { min(measure(labelAttr($0), iw), two) }.max() ?? 0
         anyBar = stats.contains { $0.frac != nil }
-        rowH = s.rowTop + lh + s.label * 0.45 + ceil(valueAttr(stats[0], s.value).size().height) + (anyBar ? s.bar + 10 : 0)
+        rowH = s.rowTop + lh + s.label * 0.45 + ceil(valueAttr(stats[0], s.value).size().height) + (anyBar ? 10 + s.bar + 6 + captionH() : 0)
+            + (rows > 1 ? s.rowTop * 0.6 : 0)
         return CGFloat(rows) * rowH
     }
 
@@ -235,6 +286,7 @@ final class Strip: Flip {
         let rows = Int(ceil(Double(stats.count) / Double(perRow)))
         let two = measure(styled("A\nA", s.label, .medium, line: 1.1), 100)
         let vf = font(s.value, .semibold, tab: true)
+        let below = (anyBar ? 10 + s.bar + 6 + captionH() : 0) + (rows > 1 ? s.rowTop * 0.6 : 0)
         for r in 0..<rows {
             let y0 = CGFloat(r) * rowH
             s.divider.setFill(); NSRect(x: 0, y: y0, width: bounds.width, height: 1).fill()
@@ -248,16 +300,18 @@ final class Strip: Flip {
                 labelAttr(st).draw(with: NSRect(x: x, y: y0 + s.rowTop, width: iw, height: two),
                                    options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine])
                 // values share one baseline across the row, whatever size they were fitted to
-                let base = y0 + rowH - (anyBar ? s.bar + 10 : 0) + vf.descender
+                let base = y0 + rowH - below + vf.descender
                 let v = fittedValue(st, iw)
                 let f = v.attribute(.font, at: 0, effectiveRange: nil) as! NSFont
                 v.draw(at: NSPoint(x: x, y: base - f.ascender))
                 if let fr = st.frac {
-                    let track = NSRect(x: x, y: y0 + rowH - s.bar, width: iw, height: s.bar)
+                    let done = fr >= 1
+                    let col = done && s.data != ink ? positive : s.data
+                    let track = NSRect(x: x, y: y0 + rowH - below + 10, width: iw, height: s.bar)
                     s.track.setFill(); NSBezierPath(roundedRect: track, xRadius: s.bar / 2, yRadius: s.bar / 2).fill()
                     var bar = track; bar.size.width = max(s.bar, track.width * CGFloat(min(1, max(0, fr))))
-                    (fr >= 1 && s.data != ink ? positive : s.data).setFill()
-                    NSBezierPath(roundedRect: bar, xRadius: s.bar / 2, yRadius: s.bar / 2).fill()
+                    col.setFill(); NSBezierPath(roundedRect: bar, xRadius: s.bar / 2, yRadius: s.bar / 2).fill()
+                    styled(st.left ?? "", s.label, .semibold, col).draw(at: NSPoint(x: x, y: track.maxY + 6))
                 }
             }
         }
@@ -284,16 +338,6 @@ class KeyWindow: NSWindow {
 // MARK: toast / alert / quiet card
 
 // Strike alerts: a solid red frame round every screen, pulsing. Flat, no glow.
-class EdgeView: NSView {
-    var color = NSColor.systemRed
-    override func draw(_ r: NSRect) {
-        color.setFill()
-        let t: CGFloat = 7, b = bounds
-        [NSRect(x: 0, y: 0, width: b.width, height: t), NSRect(x: 0, y: b.height - t, width: b.width, height: t),
-         NSRect(x: 0, y: 0, width: t, height: b.height), NSRect(x: b.width - t, y: 0, width: t, height: b.height)].forEach { $0.fill() }
-    }
-}
-
 enum Kind { case toast, alert, quiet }
 
 class Card: NSObject {
@@ -316,7 +360,7 @@ class Card: NSObject {
         let card = Panel(radius: radius)
         var y = pad
 
-        let meta = Text(metaLine(lead, clock("HH:mm"), q ? 12 : 13, leadColor: strikes > 0 && !q ? accent : muted, restColor: faint))
+        let meta = Text(metaLine(lead, arg("meta").isEmpty ? clock("HH:mm") : arg("meta"), q ? 12 : 13, leadColor: strikes > 0 && !q ? accent : muted, restColor: faint))
         let mh = meta.fit(iw); meta.frame = NSRect(x: pad, y: y, width: iw, height: mh); card.addSubview(meta)
         y += mh + (q ? 6 : al ? 12 : 8)
 
@@ -335,7 +379,7 @@ class Card: NSObject {
 
         if !stats.isEmpty {
             y += q ? 12 : al ? 22 : 16
-            let st = Strip(StripStyle(label: q ? 11 : 12, value: q ? 18 : al ? 28 : 22, gap: q ? 10 : 14, bar: 3, rowTop: q ? 10 : 14,
+            let st = Strip(StripStyle(label: q ? 11 : 12, value: q ? 18 : al ? 28 : 22, gap: q ? 10 : 14, bar: q ? 4 : 5, rowTop: q ? 10 : 14,
                                       labelColor: faint, unitColor: faint, valueColor: ink, divider: edge, track: hex(0x2C2C2C), data: data))
             let h = st.fit(iw); st.frame = NSRect(x: pad, y: y, width: iw, height: h); card.addSubview(st)
             y += h
@@ -354,6 +398,10 @@ class Card: NSObject {
         y += pad
         let h = y
         card.frame = NSRect(x: 0, y: 0, width: w, height: h)
+        if !arg("by").isEmpty {  // who wrote the words (--by), lowkey in the bottom-left corner
+            let by = Text(styled(arg("by"), 9.5, .regular, faint))
+            let bh = by.fit(iw / 2); by.frame = NSRect(x: pad, y: h - pad / 2 - bh / 2, width: iw / 2, height: bh); card.addSubview(by)
+        }
 
         let sf = NSScreen.main!
         let frame = al ? NSRect(x: sf.frame.midX - w / 2, y: sf.frame.midY - h / 2 + 70, width: w, height: h)
@@ -388,17 +436,22 @@ class Card: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + secs) { self.close() }
     }
 
+    // Four 7-pt strips per screen, not one transparent full-screen window: a see-through window covering the whole
+    // display made WindowServer re-blend every frame (~100% CPU, ~40 fps; seen 24 Oct).
     func showEdges() {
+        let t: CGFloat = 7
         for screen in NSScreen.screens {
-            let e = NSWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-            e.level = .statusBar
-            e.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-            e.isOpaque = false; e.backgroundColor = .clear; e.ignoresMouseEvents = true
-            let v = EdgeView(frame: NSRect(origin: .zero, size: screen.frame.size)); v.color = accent
-            e.contentView = v
-            e.alphaValue = 0
-            e.orderFrontRegardless()
-            edges.append(e)
+            let f = screen.frame
+            for r in [NSRect(x: f.minX, y: f.minY, width: f.width, height: t), NSRect(x: f.minX, y: f.maxY - t, width: f.width, height: t),
+                      NSRect(x: f.minX, y: f.minY, width: t, height: f.height), NSRect(x: f.maxX - t, y: f.minY, width: t, height: f.height)] {
+                let e = NSWindow(contentRect: r, styleMask: [.borderless], backing: .buffered, defer: false)
+                e.level = .statusBar
+                e.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+                e.isOpaque = true; e.backgroundColor = accent; e.ignoresMouseEvents = true; e.hasShadow = false
+                e.alphaValue = 0
+                e.orderFrontRegardless()
+                edges.append(e)
+            }
         }
         pulse(6)
     }
@@ -437,13 +490,40 @@ class Card: NSObject {
 // MARK: overlay / jail
 
 // --image: the mirror. Decoded once at screen resolution (the source photos are up to 28 MB).
-let mirror: CGImage? = {
-    let path = arg("image")
+func loadImage(_ path: String) -> CGImage? {
     guard !path.isEmpty, let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
     let px = (NSScreen.screens.map { max($0.frame.width, $0.frame.height) * $0.backingScaleFactor }.max() ?? 3000) * 1.12
     let o: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
                               kCGImageSourceThumbnailMaxPixelSize: px, kCGImageSourceShouldCacheImmediately: true]
     return CGImageSourceCreateThumbnailAtIndex(src, 0, o as CFDictionary)
+}
+
+// A meme (anything under memes/, or a .json sequence there) is set beside the words, never under them:
+//   {"frames": ["close.jpg", "wide.jpg"], "hold": 1.8, "focus": [0.2, 0.8, 3.0]}
+// shows frame 1, then cuts to frame 2 and pulls back from focus (x, y from the top-left, zoom) to the whole picture.
+struct Meme { let frames: [CGImage]; let hold: Double; let focus: (CGFloat, CGFloat, CGFloat)?; var align: [CGFloat] = [] }
+let meme: Meme? = {
+    let path = arg("image")
+    if path.lowercased().hasSuffix(".json") {
+        guard let d = FileManager.default.contents(atPath: path),
+              let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              let names = j["frames"] as? [String] else { return nil }
+        let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
+        let frames = names.compactMap { loadImage(dir.appendingPathComponent($0).path) }
+        guard !frames.isEmpty else { return nil }
+        let f = (j["focus"] as? [Double]).flatMap { $0.count == 3 ? (CGFloat($0[0]), CGFloat($0[1]), CGFloat($0[2])) : nil }
+        return Meme(frames: frames, hold: j["hold"] as? Double ?? 1.8, focus: f,
+                    align: (j["align"] as? [Double] ?? []).map { CGFloat($0) })  // per frame: 0 keeps the left, 1 the right
+    }
+    guard path.contains("/memes/"), let img = loadImage(path) else { return nil }
+    return Meme(frames: [img], hold: 0, focus: nil)
+}()
+let mirror: CGImage? = meme == nil ? loadImage(arg("image")) : nil
+// A meme drawn for the screen (close to its shape, dark space left for the words) goes full-bleed like a photo.
+let memeFull: Bool = {
+    guard let mm = meme, let sc = NSScreen.main?.frame else { return false }
+    let sr = sc.width / sc.height
+    return mm.frames.allSatisfy { let r = CGFloat($0.width) / CGFloat($0.height); return max(r / sr, sr / r) < 1.12 }
 }()
 
 // "beach-house-01.jpg" → "Beach House"
@@ -454,14 +534,17 @@ let mirrorCaption: String = {
 }()
 
 final class ImageFill: NSView {
-    let img: CGImage
+    var img: CGImage { didSet { needsDisplay = true } }
+    var fit = false
+    var alignX: CGFloat = 0.5  // where a crop keeps the picture: 1 = its right edge (memes: the wall is on the right)
     init(_ i: CGImage) { img = i; super.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError() }
     override func draw(_ r: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let iw = CGFloat(img.width), ih = CGFloat(img.height), s = max(bounds.width / iw, bounds.height / ih)
+        let iw = CGFloat(img.width), ih = CGFloat(img.height)
+        let s = fit ? min(bounds.width / iw, bounds.height / ih) : max(bounds.width / iw, bounds.height / ih)
         ctx.interpolationQuality = .high
-        ctx.draw(img, in: CGRect(x: (bounds.width - iw * s) / 2, y: (bounds.height - ih * s) / 2, width: iw * s, height: ih * s))
+        ctx.draw(img, in: CGRect(x: (bounds.width - iw * s) * alignX, y: (bounds.height - ih * s) / 2, width: iw * s, height: ih * s))
     }
 }
 
@@ -484,6 +567,7 @@ struct Look { let ground: NSColor?; let body, faint, divider, track, data: NSCol
 let lookRed = Look(ground: redField, body: NSColor(white: 1, alpha: 0.9), faint: NSColor(white: 1, alpha: 0.72),
                    divider: NSColor(white: 1, alpha: 0.3), track: NSColor(white: 1, alpha: 0.28), data: ink)
 let lookJail = Look(ground: blackField, body: bodyInk, faint: faint, divider: edge, track: hex(0x2C2C2C), data: accent)
+let lookMeme = Look(ground: blackField, body: bodyInk, faint: faint, divider: edge, track: hex(0x2C2C2C), data: accent)
 let lookPhoto = Look(ground: nil, body: NSColor(white: 1, alpha: 0.9), faint: NSColor(white: 1, alpha: 0.75),
                      divider: NSColor(white: 1, alpha: 0.32), track: NSColor(white: 1, alpha: 0.3), data: ink)
 
@@ -504,8 +588,8 @@ class Overlay: NSObject, NSTextFieldDelegate {
 
     func show(wait: Int, ttl: String, body: String, prompt: String) {
         remaining = wait
-        let photo = mirror != nil
-        let L = photo ? lookPhoto : look
+        let photo = mirror != nil || memeFull
+        let L = photo ? lookPhoto : meme != nil ? lookMeme : look
         for (i, screen) in NSScreen.screens.enumerated() {
             let W = screen.frame.width, H = screen.frame.height
             let w = KeyWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -535,13 +619,50 @@ class Overlay: NSObject, NSTextFieldDelegate {
                 }
             }
 
+            // meme: the picture owns the right side, full height; the words get the left column
+            var memeW: CGFloat = 0
+            if let mm = meme {
+                memeW = memeFull ? 0 : round(W * 0.56)
+                let area = memeFull ? root.bounds : NSRect(x: W - memeW, y: 0, width: memeW, height: H)
+                let box = Flip(frame: area); box.wantsLayer = true; box.layer?.masksToBounds = true
+                let first = mm.frames[0]
+                let iv = ImageFill(first); iv.frame = box.bounds; iv.wantsLayer = true; iv.alignX = mm.align.first ?? 1
+                iv.layerContentsRedrawPolicy = .onSetNeedsDisplay; iv.layerContentsPlacement = .scaleProportionallyToFill
+                // fill the column unless that would crop more than ~20% of the picture
+                let ar = CGFloat(first.width) / CGFloat(first.height), br = area.width / area.height
+                iv.fit = max(ar / br, br / ar) > 1.25
+                box.addSubview(iv); root.addSubview(box)
+                if memeFull { root.addSubview(Scrim(frame: root.bounds)) }
+                if mm.frames.count > 1 && !snapping || mm.frames.count > 1 && Double(arg("snapafter", "1")) ?? 1 > mm.hold {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + mm.hold) {
+                        iv.img = mm.frames[1]
+                        iv.alignX = mm.align.count > 1 ? mm.align[1] : 1
+                        let r2 = CGFloat(mm.frames[1].width) / CGFloat(mm.frames[1].height)
+                        iv.fit = max(r2 / br, br / r2) > 1.25
+                        guard let (fx, fy, z) = mm.focus else { return }
+                        let b = box.bounds
+                        iv.frame = NSRect(x: b.width / 2 - fx * b.width * z, y: b.height / 2 - fy * b.height * z, width: b.width * z, height: b.height * z)
+                        if snapping { iv.frame = b; return }
+                        NSAnimationContext.runAnimationGroup { c in
+                            c.duration = 1.3; c.timingFunction = CAMediaTimingFunction(controlPoints: 0.6, 0, 0.2, 1)
+                            iv.animator().frame = b
+                        }
+                    }
+                }
+            }
+
             // meta, top-left: "Strike 2 of 3 · Thu 22 Oct, 00:12"
             let mt = Text(metaLine(meta, clock("EEE d MMM, HH:mm"), 17, leadColor: L.data == accent ? accent : ink, restColor: L.faint))
-            let mth = mt.fit(W); mt.frame = NSRect(x: m, y: m * 0.75, width: W - 2 * m, height: mth); root.addSubview(mt)
+            let mth = mt.fit(W); mt.frame = NSRect(x: m, y: m * 0.75, width: W - memeW - 2 * m, height: mth); root.addSubview(mt)
+            if !arg("by").isEmpty {  // who wrote the words (--by), lowkey in the bottom-left corner
+                let by = Text(styled(arg("by"), 11, .regular, L.faint))
+                let bh = by.fit(W / 3); by.frame = NSRect(x: m, y: H - m * 0.5 - bh, width: W / 3, height: bh); root.addSubview(by)
+            }
 
             // red/black field: the type owns the whole width; photo: the left part, the picture keeps the rest
-            let cw: CGFloat = photo ? min(1040, W * 0.62) : W - 2 * m
-            let titleSize = photo ? min(104, max(48, round(W * 0.05))) : min(176, max(64, round(W * 0.084)))
+            let cw: CGFloat = memeFull ? W * 0.42 : photo ? min(1040, W * 0.62) : meme != nil ? W - memeW - 1.6 * m : W - 2 * m
+            let titleSize = photo ? min(104, max(48, round(W * 0.05))) : meme != nil ? min(96, max(44, round(W * 0.042)))
+                                  : min(176, max(64, round(W * 0.084)))
             var items: [(NSView, CGFloat, CGFloat, CGFloat)] = []  // view, gap before, height, width
 
             let tA = styled(ttl, titleSize, .bold, ink, kern: -titleSize * 0.035, line: 0.96)
@@ -556,8 +677,10 @@ class Overlay: NSObject, NSTextFieldDelegate {
             }
 
             if !stats.isEmpty {
-                let st = Strip(StripStyle(label: 16, value: photo ? 52 : 60, gap: 24, bar: 4, rowTop: 18,
-                                          labelColor: L.faint, unitColor: L.faint, valueColor: ink, divider: L.divider, track: L.track, data: L.data))
+                var ss = StripStyle(label: 17, value: photo ? 52 : 60, gap: 24, bar: 8, rowTop: 18,
+                                    labelColor: L.faint, unitColor: L.faint, valueColor: ink, divider: L.divider, track: L.track, data: L.data)
+                ss.seconds = meme == nil
+                let st = Strip(ss)
                 let sw = photo ? min(cw, 1040) : cw
                 items.append((st, 48, st.fit(sw), sw))
             }
