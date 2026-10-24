@@ -7,8 +7,8 @@
 The watcher decides when to speak and writes a plain draft from the facts; Grok (xAI Responses API) rewrites it.
 No XAI_API_KEY, an error, or a spent budget: the plain draft is shown.
 
-Env: XAI_API_KEY, NOTCH_GROK_MODEL (grok-4.7), NOTCH_GROK_EFFORT (low), NOTCH_GROK_DAY_USD (0.10),
-     NOTCH_GROK_MONTH_USD (3.00), NOTCH_GROK_HOME (~/.notch-grok)
+Env: XAI_API_KEY, NOTCH_GROK_MODEL (grok-4.20-0309-non-reasoning), NOTCH_GROK_EFFORT (none),
+     NOTCH_GROK_DAY_USD (0.08), NOTCH_GROK_MONTH_USD (2.50), NOTCH_GROK_HOME (~/.notch-grok)
 """
 import argparse
 import datetime as dt
@@ -27,11 +27,13 @@ NUDGE = ROOT / "nudge" / "nudge"
 HOME = Path(os.environ.get("NOTCH_GROK_HOME") or Path.home() / ".notch-grok")
 LEDGER = HOME / "spend.jsonl"  # one line per paid call: time, model, usd, seconds. No text is stored.
 API = "https://api.x.ai/v1/responses"
-MODEL = os.environ.get("NOTCH_GROK_MODEL", "grok-4.7")
-EFFORT = os.environ.get("NOTCH_GROK_EFFORT", "low")
-PRICE = (2.00, 0.50, 6.00)  # USD per 1M input / cached input / output tokens, grok-4.7 (docs.x.ai)
-DAY_USD = float(os.environ.get("NOTCH_GROK_DAY_USD", "0.10"))
-MONTH_USD = float(os.environ.get("NOTCH_GROK_MONTH_USD", "3.00"))
+# grok-4.7 on low effort (tried first) thought 2-3.7k tokens per callout: 20-40 s and $0.014-0.024 each, garbled lines.
+# The non-reasoning model answers in ~1 s for ~$0.001-0.003 and sounds more like Grok. Effort none = no reasoning field.
+MODEL = os.environ.get("NOTCH_GROK_MODEL", "grok-4.20-0309-non-reasoning")
+EFFORT = os.environ.get("NOTCH_GROK_EFFORT", "none")
+PRICE = (1.25, 0.20, 2.50)  # USD per 1M input / cached input / output tokens, grok-4.20 (docs.x.ai; grok-4.7: 2/0.5/6)
+DAY_USD = float(os.environ.get("NOTCH_GROK_DAY_USD", "0.08"))
+MONTH_USD = float(os.environ.get("NOTCH_GROK_MONTH_USD", "2.50"))
 
 SYSTEM = """You write one pop-up for a focus tool on macOS. The pop-up is a dark card at the top of the screen with
 a title and one or two lines of text. You write both.
