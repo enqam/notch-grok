@@ -5,7 +5,7 @@
     python3 notch_grok.py spend
 
 The watcher decides when to speak and writes a plain draft from the facts; Grok (xAI Responses API) rewrites it.
-Guards drop a rewrite that overflows the card or uses a number the facts do not contain. No XAI_API_KEY,
+Guards drop a rewrite that overflows the island or uses a number the facts do not contain. No XAI_API_KEY,
 an error, a failed guard or a spent budget: the plain draft is shown.
 
 Env: XAI_API_KEY, NOTCH_GROK_MODEL (grok-4.20-0309-non-reasoning), NOTCH_GROK_EFFORT (none),
@@ -36,15 +36,15 @@ PRICE = (1.25, 0.20, 2.50)  # USD per 1M input / cached input / output tokens, g
 DAY_USD = float(os.environ.get("NOTCH_GROK_DAY_USD", "0.08"))
 MONTH_USD = float(os.environ.get("NOTCH_GROK_MONTH_USD", "2.50"))
 
-SYSTEM = """You write one pop-up for a focus tool on macOS. The pop-up is a dark card at the top of the screen with
-a title and one or two lines of text. You write both.
+SYSTEM = """You write one pop-up for a focus tool on macOS. The pop-up is a black island under the notch: a time line
+is already drawn above two short lines of text. You write those two lines.
 
 Voice: direct, confrontational, clear, human. Talk to the user as "you", like a blunt friend who calls out the
 excuse to their face. No coach filler, no pep talk, no therapy voice, no robotic telemetry. Swearing is fine when it
 lands.
 
 - title: the callout. Max 10 words. Readable in half a second.
-- text: what is at stake, or the next physical move. One or two short sentences.
+- text: what is at stake, or the next physical move. Max 14 words.
 
 Rules:
 - Apps, sites and tasks by their human name (YouTube, X, "the report"), never bundle ids or raw browser names.
@@ -121,8 +121,8 @@ def check(facts, draft_title, draft_text, title, text):
     """Guards on a rewrite. Returns the reason it fails, or '' when it may be shown."""
     if not title or not text:
         return "empty"
-    if len(title) > 70 or len(text) > 160:
-        return "too long for the card"
+    if len(title) > 70 or len(text) > 100 or len(text.split()) > 16:
+        return "too long for the island"  # one fact line + one move line
     grounded = set(re.findall(r"\d+", f"{facts} {draft_title} {draft_text}"))
     invented = [n for n in re.findall(r"\d+", f"{title} {text}") if n not in grounded]
     if invented:
@@ -160,13 +160,22 @@ Write the pop-up from scratch in your own voice."""
 
 # ---------------------------------------------------------------- the notch
 
+def iso(t):
+    return t.strftime("%Y-%m-%dT%H:%M")
+
+
 def hm(minutes):
     minutes = max(0, int(round(minutes)))
     return f"{minutes}m" if minutes < 60 else f"{minutes // 60}h" if minutes % 60 == 0 else f"{minutes // 60}h {minutes % 60:02d}m"
 
 
 def show(title, text, by, block, wastes, dry=False):
-    args = [str(NUDGE), "alert", "--title", title, "--msg", text, "--secs", "60"]
+    """Draw the island: the block as a time line, the words under it."""
+    start, end, label = block
+    args = [str(NUDGE), "alert", "--title", title, "--move", text,
+            "--line", f"{iso(start)}/{iso(end)}",
+            "--seg", f"{iso(start)}/{iso(end)}={label}",
+            "--secs", "60"]
     if by:
         args += ["--by", by]
     if dry or not NUDGE.exists():
