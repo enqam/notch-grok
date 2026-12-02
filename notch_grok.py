@@ -170,12 +170,14 @@ def hm(minutes):
 
 
 def show(title, text, by, block, wastes, dry=False):
-    """Draw the island: the block as a time line, the words under it."""
+    """Draw the island: the block as a time line, off-task runs as hot bars, the words under it."""
     start, end, label = block
     args = [str(NUDGE), "alert", "--title", title, "--move", text,
             "--line", f"{iso(start)}/{iso(end)}",
-            "--seg", f"{iso(start)}/{iso(end)}={label}",
+            "--seg", f"{iso(start)}/{iso(end)}={label}!past",
             "--secs", "60"]
+    if wastes:
+        args += ["--waste", "|".join(f"{iso(a)}/{iso(b)}={name} {hm((b - a).total_seconds() / 60)}" for a, b, name in wastes)]
     if by:
         args += ["--by", by]
     if dry or not NUDGE.exists():
