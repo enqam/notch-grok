@@ -8,7 +8,10 @@
 //                  [--msg "second line"] [--secs 20] [--sound Glass]
 //   nudge alert    island under the notch. Return, Esc, Space or a click closes it (keys ignored for 0.6 s).
 //                  [--hero "1h 44m" | "@2026-12-02T23:55"] [--note "past 22:30"]
-//                  [--line START/END[!hot]] [--seg "S/E[!hot]|…"] [--mark "T[=label]|…"] [--ticks "T[=label]|…"]
+//                  [--line START/END[!hot]] [--seg "S/E[=label][!hot|!past|!dead]|…"] [--waste "S/E[=label]|…"]
+//                  [--mark "T[=label]|…"] [--ticks "T[=label]|…"]
+//                  seg !past = the part before now is done work (white 75%); !dead = it died (hollow outline);
+//                  --waste = hot bars over the track and the blocks (minutes wasted), hot labels on a row of their own.
 //                  [--cells wwieeeeeee] --title FACT [--move M | --action M | --msg M] [--secs 600]
 //   nudge overlay  the Field, full screen, every display. Locked for --wait seconds (the input's underline fills),
 //                  then a commitment of three words or more closes it (→ ../state/commitments.log).
@@ -106,15 +109,26 @@ if mode != "toast" && FileManager.default.fileExists(atPath: stateDir.appendingP
     mode = "toast"
 }
 
-struct Span { let s: Date; let e: Date; let hot: Bool }
+struct Span { let s: Date; let e: Date; let hot: Bool; var label: String = ""; var past = false; var dead = false }
 struct Mark { let t: Date; let label: String }
 
 func parseRange(_ raw: String) -> Span? {
-    var s = raw.trimmingCharacters(in: .whitespaces), hot = false
-    if s.lowercased().hasSuffix("!hot") { hot = true; s = String(s.dropLast(4)) }
+    var s = raw.trimmingCharacters(in: .whitespaces), hot = false, past = false, dead = false, lbl = ""
+    while true {  // suffixes, any order, after the label: "S/E=Draft!dead"
+        let l = s.lowercased()
+        if l.hasSuffix("!hot") { hot = true; s = String(s.dropLast(4)) }
+        else if l.hasSuffix("!past") { past = true; s = String(s.dropLast(5)) }
+        else if l.hasSuffix("!dead") { dead = true; s = String(s.dropLast(5)) }
+        else { break }
+        s = s.trimmingCharacters(in: .whitespaces)
+    }
+    if let eq = s.firstIndex(of: "=") {
+        lbl = clean(String(s[s.index(after: eq)...]))
+        s = String(s[..<eq])
+    }
     let p = s.split(separator: "/", maxSplits: 1).map { String($0) }
     guard p.count == 2, let a = parseTarget(p[0]), let b = parseTarget(p[1]), b > a else { return nil }
-    return Span(s: a, e: b, hot: hot)
+    return Span(s: a, e: b, hot: hot, label: lbl, past: past, dead: dead)
 }
 func parseMark(_ raw: String) -> Mark? {
     let p = raw.split(separator: "=", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespaces) }
@@ -124,12 +138,14 @@ func parseMark(_ raw: String) -> Mark? {
 
 let axis: Span? = parseRange(arg("line"))
 let segs: [Span] = arg("seg").split(separator: "|").compactMap { parseRange(String($0)) }
+let wastes: [Span] = arg("waste").split(separator: "|").compactMap { parseRange(String($0)) }
 let marks: [Mark] = arg("mark").split(separator: "|").compactMap { parseMark(String($0)) }
 let tickArg: [Mark] = arg("ticks").split(separator: "|").compactMap { parseMark(String($0)) }
 let cellsArg: [Character] = Array(arg("cells").lowercased().filter { "wei".contains($0) }.suffix(10))
 let heroArg = arg("hero").trimmingCharacters(in: .whitespaces)
 let heroTarget: Date? = heroArg.hasPrefix("@") ? parseTarget(String(heroArg.dropFirst())) : nil
 let note = clean(arg("note"))
+let captionArg = clean(arg("caption"))  // optional "Left|Right" legend above cells or line
 let move: String = !arg("move").isEmpty ? clean(arg("move")) : !arg("action").isEmpty ? clean(arg("action")) : msg
 let trail: String = {
     if !arg("trail").isEmpty { return clean(arg("trail")) }
@@ -310,11 +326,23 @@ let returnGlyph: NSImage? = {
     }
 }()
 
-// The line: one horizontal axis of time with ink on it. Track 2 pt at 16%; segments 12 pt, radius 3, min 4 pt
-// (white = active on work, hot = entertainment); markers 2 × 20 (now white, bed/due 42%); tick labels 7 pt under.
+// The line: one horizontal axis of time with labeled segments above, track + blocks in middle, ticks under.
+// Track 2 pt at 16%; segments 12 pt, radius 3, min 5 pt (white = work, hot = entertainment); markers 2 × 20.
 // A "bed" marker dims the track after it to 8% (those hours do not exist).
+// Reality (2 Dec): a block's part before now is white 75% (!past) or a hollow outline (!dead: white 24% stroke over
+// white 6%); --waste bars are hot, 14 pt, cut out of whatever they cover by a 1 pt black hairline, and their labels get
+// their own hot row under the block names, so the red reads as eating the block; the now marker grows to 2 × 22.
 final class TimeLine: Flip {
-    static let lineTop: CGFloat = 4, height: CGFloat = 4 + 12 + 7 + 14
+    static let hasSegLabels: Bool = segs.contains { !$0.label.isEmpty }
+    static let hasWasteLabels: Bool = wastes.contains { !$0.label.isEmpty }
+    static let reality: Bool = !wastes.isEmpty || segs.contains { $0.past || $0.dead }
+    static var segRowY: CGFloat { 0 }
+    static var wasteRowY: CGFloat { hasSegLabels ? 16 : 0 }
+    static var lineTop: CGFloat {
+        if hasWasteLabels { return hasSegLabels ? 36 : 20 }
+        return hasSegLabels ? 20 : 4
+    }
+    static var height: CGFloat { lineTop + 12 + 7 + 14 }
     let span: Span
     var progress: CGFloat = 1 { didSet { needsDisplay = true } }
     init(_ s: Span, frame: NSRect) { span = s; super.init(frame: frame) }
@@ -331,74 +359,154 @@ final class TimeLine: Flip {
         let W = bounds.width
         func label(_ d: Date, _ given: String = "") -> String {
             if !given.isEmpty { return given }
+            if let t = tickArg.first(where: { abs($0.t.timeIntervalSince(d)) < 60 && !$0.label.isEmpty }) { return t.label }
             if let m = marks.first(where: { abs($0.t.timeIntervalSince(d)) < 60 && !$0.label.isEmpty }) { return m.label }
-            if abs(d.timeIntervalSince(span.s)) < 60 && abs(span.s.timeIntervalSince(now())) < 60 { return "now" }
+            if abs(d.timeIntervalSince(span.s)) < 60 && abs(span.s.timeIntervalSince(now())) < 60 { return "Now" }
             return clock("HH:mm", d)
         }
         var out = [Tick(x: 0, text: label(span.s), align: -1), Tick(x: W, text: label(span.e), align: 1)]
         if !tickArg.isEmpty {
             out += tickArg.map { Tick(x: x($0.t), text: label($0.t, $0.label), align: 0) }
-        } else {
-            out += marks.filter { !$0.label.isEmpty }.map { Tick(x: x($0.t), text: $0.label, align: 0) }
-            if let last = segs.max(by: { $0.e < $1.e }) { out.append(Tick(x: x(last.e), text: label(last.e), align: 0)) }
-            out += segs.sorted { $0.e.timeIntervalSince($0.s) > $1.e.timeIntervalSince($1.s) }
-                .map { Tick(x: x($0.e), text: label($0.e), align: 0) }
         }
-        // place by priority; drop any label within 6 pt of one already placed
-        let role = Role(font: rounded(11), color: ink(0.42), lineH: 14)
+        out += marks.filter { !$0.label.isEmpty }.map { Tick(x: x($0.t), text: $0.label, align: 0) }
+        if let last = segs.max(by: { $0.e < $1.e }) { out.append(Tick(x: x(last.e), text: clock("HH:mm", last.e), align: 0)) }
+        out += segs.sorted { $0.e.timeIntervalSince($0.s) > $1.e.timeIntervalSince($1.s) }
+            .map { Tick(x: x($0.e), text: clock("HH:mm", $0.e), align: 0) }
+        // place by priority; drop any label within 8 pt of one already placed
+        let role = Role(font: rounded(11), color: ink(0.46), lineH: 14)
         var placed: [(NSRect, Tick)] = []
         for (i, t) in out.enumerated() {
-            if i >= 2 && (t.x < 1 || t.x > W - 1) { continue }  // the axis ends already carry their labels
+            if i >= 2 && (t.x < 1 || t.x > W - 1) { continue }
             let w = textWidth(t.text, role)
-            var minX = t.align < 0 ? t.x : t.align > 0 ? t.x - w : t.x - w / 2
-            minX = min(W - w, max(0, minX))
-            let r = NSRect(x: minX, y: 0, width: w, height: 14)
-            if placed.contains(where: { r.minX < $0.0.maxX + 6 && r.maxX + 6 > $0.0.minX }) { continue }
-            placed.append((r, Tick(x: minX, text: t.text, align: -1)))
+            var xs = [t.align < 0 ? t.x : t.align > 0 ? t.x - w : t.x - w / 2]
+            if TimeLine.reality && t.align == 0 { xs += [t.x - w, t.x] }  // reality: a crowded tick sits beside its marker
+            for cand in xs {
+                let minX = min(W - w, max(0, cand))
+                let r = NSRect(x: minX, y: 0, width: w, height: 14)
+                if placed.contains(where: { r.minX < $0.0.maxX + 8 && r.maxX + 8 > $0.0.minX }) { continue }
+                placed.append((r, Tick(x: minX, text: t.text, align: -1)))
+                break
+            }
         }
         return placed.map { $0.1 }
     }
 
+    // A label over [x0, x1] on one row: centred, else (fallbacks) flush left / flush right; dropped if it still collides.
+    func placeLabel(_ a: NSAttributedString, x0: CGFloat, x1: CGFloat, y: CGFloat, fallbacks: Bool, _ placed: inout [NSRect]) {
+        let W = bounds.width, lw = ceil(a.size().width)
+        var xs = [x0 < 4 ? 0 : (x0 + x1) / 2 - lw / 2]
+        if fallbacks { xs += [x0, x1 - lw] }
+        for cand in xs {
+            let lx = min(W - lw, max(0, cand))
+            let rect = NSRect(x: lx, y: y, width: lw, height: 14)
+            if placed.contains(where: { rect.minX < $0.maxX + 8 && rect.maxX + 8 > $0.minX }) { continue }
+            placed.append(rect)
+            drawLine(a, x: lx, top: y, w: lw + 2, lineH: 14)
+            return
+        }
+    }
+
     override func draw(_ dirty: NSRect) {
         let W = bounds.width, top = TimeLine.lineTop, mid = top + 6
-        let bedX = marks.first { $0.label.lowercased() == "bed" }.map { x($0.t) } ?? W
-        ink(0.16).setFill(); pill(NSRect(x: 0, y: mid - 1, width: bedX, height: 2), 1).fill()
+        let bedX = marks.first { $0.label.lowercased().contains("bed") }.map { x($0.t) } ?? W
+        ink(0.18).setFill(); pill(NSRect(x: 0, y: mid - 1, width: bedX, height: 2), 1).fill()
         if bedX < W { ink(0.08).setFill(); pill(NSRect(x: bedX, y: mid - 1, width: W - bedX, height: 2), 1).fill() }
 
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: NSRect(x: -2, y: 0, width: W * progress + 2, height: top + 20)).addClip()
+        let n = now()
+        var rows: [[NSRect]] = [[], []]  // placed labels: block names, then (own row when both exist) waste
+        let wasteRow = TimeLine.hasSegLabels ? 1 : 0
         for s in segs {
             var x0 = x(s.s), x1 = x(s.e)
+            if x1 - x0 < 5 { x1 = x0 + 5; if x1 > W { x1 = W; x0 = W - 5 } }
+            let r = NSRect(x: x0, y: top, width: x1 - x0, height: 12)
+            if !s.hot && (s.past || s.dead) && n > s.s {
+                // one pill, two inks: before now (done 75% / dead hollow), after now solid white
+                let nx = min(x1, max(x0, x(n)))
+                NSGraphicsContext.saveGraphicsState()
+                NSBezierPath(rect: NSRect(x: x0 - 1, y: top - 1, width: nx - x0 + 1, height: 14)).addClip()
+                if s.dead {
+                    ink(0.06).setFill(); pill(r, 3).fill()
+                    let o = pill(r.insetBy(dx: 0.5, dy: 0.5), 2.5); o.lineWidth = 1; ink(0.24).setStroke(); o.stroke()
+                } else {
+                    ink(0.75).setFill(); pill(r, 3).fill()
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                if nx < x1 {
+                    NSGraphicsContext.saveGraphicsState()
+                    NSBezierPath(rect: NSRect(x: nx, y: top - 1, width: x1 - nx + 1, height: 14)).addClip()
+                    ink(1).setFill(); pill(r, 3).fill()
+                    NSGraphicsContext.restoreGraphicsState()
+                }
+            } else {
+                (s.hot ? hot : ink(1)).setFill(); pill(r, 3).fill()
+            }
+            if !s.label.isEmpty {
+                let lr = Role(font: sans(11, .medium), color: s.hot ? hot : s.dead ? ink(0.5) : ink(0.76), lineH: 14)
+                let a = NSMutableAttributedString(attributedString: attributed(s.label, lr))
+                if s.dead {
+                    a.addAttributes([.strikethroughStyle: NSUnderlineStyle.single.rawValue, .strikethroughColor: ink(0.5)],
+                                    range: NSRange(location: 0, length: a.length))
+                }
+                placeLabel(a, x0: x0, x1: x1, y: TimeLine.segRowY, fallbacks: false, &rows[0])
+            }
+        }
+        for w in wastes {
+            var x0 = x(w.s), x1 = x(w.e)
             if x1 - x0 < 4 { x1 = x0 + 4; if x1 > W { x1 = W; x0 = W - 4 } }
-            (s.hot ? hot : ink(1)).setFill(); pill(NSRect(x: x0, y: top, width: x1 - x0, height: 12), 3).fill()
+            let r = NSRect(x: x0, y: top - 1, width: x1 - x0, height: 14)
+            NSColor.black.setFill(); pill(r.insetBy(dx: -1, dy: -1), 4).fill()  // the hairline where red cuts into white
+            hot.setFill(); pill(r, 3).fill()
+            if !w.label.isEmpty {
+                let lr = Role(font: sans(11, .semibold), color: hot, lineH: 14)
+                placeLabel(attributed(w.label, lr), x0: x0, x1: x1, y: TimeLine.wasteRowY, fallbacks: true, &rows[wasteRow])
+            }
         }
         for m in marks {
             let mx = min(W - 1, max(1, x(m.t)))
-            ink(0.42).setFill(); pill(NSRect(x: mx - 1, y: top - 4, width: 2, height: 20), 1).fill()
+            ink(0.46).setFill(); pill(NSRect(x: mx - 1, y: top - 4, width: 2, height: 20), 1).fill()
         }
-        let n = now()
         if n.timeIntervalSince(span.s) > 60 && n < span.e {
             let nx = min(W - 1, max(1, x(n)))
-            ink(1).setFill(); pill(NSRect(x: nx - 1, y: top - 4, width: 2, height: 20), 1).fill()
+            let tall: CGFloat = TimeLine.reality ? 22 : 20
+            ink(1).setFill(); pill(NSRect(x: nx - 1, y: top - (tall - 12) / 2, width: 2, height: tall), 1).fill()
         }
         NSGraphicsContext.restoreGraphicsState()
 
-        let role = Role(font: rounded(11), color: ink(0.42), lineH: 14)
+        let role = Role(font: rounded(11), color: ink(0.46), lineH: 14)
         for t in ticks() { drawLine(attributed(t.text, role), x: t.x, top: top + 12 + 7, w: textWidth(t.text, role) + 2, lineH: 14) }
     }
 }
 
-// Cells: the line counted in minutes. 10 squares, 23 pt, radius 7, gap 10, oldest left.
+// Cells: the line counted in minutes. Optional caption row above + 10 squares (23 pt, radius 7, gap 10), oldest left.
 final class Cells: Flip {
     let cells: [Character]
+    let captionLeft: String, captionRight: String
     var shown = Int.max { didSet { needsDisplay = true } }
-    init(_ c: [Character], frame: NSRect) { cells = c; super.init(frame: frame) }
+    var hasCaption: Bool { !captionLeft.isEmpty || !captionRight.isEmpty }
+    var totalHeight: CGFloat { hasCaption ? 20 + 23 : 23 }
+    init(_ c: [Character], caption: String = "", frame: NSRect) {
+        cells = c
+        let parts = caption.split(separator: "|", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespaces) }
+        captionLeft = parts.first ?? ""
+        captionRight = parts.count > 1 ? parts[1] : ""
+        super.init(frame: frame)
+    }
     required init?(coder: NSCoder) { fatalError() }
     override func hitTest(_ p: NSPoint) -> NSView? { nil }
     override func draw(_ r: NSRect) {
+        var top: CGFloat = 0
+        if hasCaption {
+            let lr = Role(font: sans(11.5, .medium), color: ink(0.5), lineH: 14)
+            let rr = Role(font: rounded(11.5), color: ink(0.72), lineH: 14)
+            if !captionLeft.isEmpty { drawLine(attributed(captionLeft, lr), x: 0, top: 0, w: bounds.width * 0.55, lineH: 14) }
+            if !captionRight.isEmpty { drawLine(attributed(captionRight, rr, align: .right), x: bounds.width * 0.35, top: 0, w: bounds.width * 0.65, lineH: 14) }
+            top = 20
+        }
         for (i, c) in cells.enumerated() where i < shown {
-            (c == "w" ? ink(0.92) : c == "e" ? hot : ink(0.10)).setFill()
-            shapePath(NSRect(x: CGFloat(i) * 33, y: 0, width: 23, height: 23), 7).fill()
+            (c == "w" ? ink(0.92) : c == "e" ? hot : ink(0.12)).setFill()
+            shapePath(NSRect(x: CGFloat(i) * 33, y: top, width: 23, height: 23), 7).fill()
         }
     }
 }
@@ -697,17 +805,17 @@ final class Island: Popup {
         var y = padY
         if hasHero {
             content.addSubview(Hero(frame: NSRect(x: padX, y: y, width: iw, height: 38)))
-            y += 38 + (axis != nil ? 16 : 18)
+            y += 38 + (axis != nil ? (TimeLine.hasSegLabels || TimeLine.hasWasteLabels ? 14 : 16) : 18)
         }
         if let a = axis {
-            let l = TimeLine(a, frame: NSRect(x: padX, y: y - TimeLine.lineTop, width: iw, height: TimeLine.height))
+            let l = TimeLine(a, frame: NSRect(x: padX, y: y, width: iw, height: TimeLine.height))
             content.addSubview(l); line = l
-            y += 12 + 7 + 14 + 20
+            y += TimeLine.height + 18
         }
         if hasCells {
-            let c = Cells(cellsArg, frame: NSRect(x: padX, y: y, width: 320, height: 23))
+            let c = Cells(cellsArg, caption: captionArg, frame: NSRect(x: padX, y: y, width: 320, height: captionArg.isEmpty ? 23 : 43))
             content.addSubview(c); cellsView = c
-            y += 23 + 18
+            y += c.totalHeight + 18
         }
         let factR = Role(font: sans(17, .semibold), color: ink(1), kern: -0.25, lineH: 22)
         let moveR = Role(font: sans(13.5, .regular), color: ink(0.62), lineH: 18)
@@ -832,15 +940,15 @@ final class ImageFill: NSView {
     }
 }
 
-// One neutral scrim: heavy at the bottom where the words sit, light at the top for the meta line, a lean from the left.
+// One neutral scrim: deeper lower-left contrast so commanding display type pops on bright photos too.
 final class Scrim: NSView {
     override func draw(_ r: NSRect) {
         let b = bounds
-        NSGradient(colors: [NSColor(white: 0, alpha: 0.86), NSColor(white: 0, alpha: 0.62), NSColor(white: 0, alpha: 0.12),
-                            NSColor(white: 0, alpha: 0), NSColor(white: 0, alpha: 0.42)],
-                   atLocations: [0, 0.30, 0.58, 0.78, 1], colorSpace: .sRGB)!.draw(in: b, angle: 90)
-        NSGradient(colors: [NSColor(white: 0, alpha: 0.5), NSColor(white: 0, alpha: 0.25), NSColor(white: 0, alpha: 0)],
-                   atLocations: [0, 0.4, 0.72], colorSpace: .sRGB)!.draw(in: b, angle: 0)
+        NSGradient(colors: [NSColor(white: 0, alpha: 0.90), NSColor(white: 0, alpha: 0.68), NSColor(white: 0, alpha: 0.16),
+                            NSColor(white: 0, alpha: 0), NSColor(white: 0, alpha: 0.44)],
+                   atLocations: [0, 0.34, 0.62, 0.80, 1], colorSpace: .sRGB)!.draw(in: b, angle: 90)
+        NSGradient(colors: [NSColor(white: 0, alpha: 0.58), NSColor(white: 0, alpha: 0.28), NSColor(white: 0, alpha: 0)],
+                   atLocations: [0, 0.45, 0.78], colorSpace: .sRGB)!.draw(in: b, angle: 0)
     }
 }
 
@@ -850,9 +958,9 @@ final class Underline: Flip {
     var fill: CGFloat = 0 { didSet { needsDisplay = true } }
     var flash = false { didSet { needsDisplay = true } }
     override func draw(_ r: NSRect) {
-        ink(0.2).setFill(); NSRect(x: 0, y: 0, width: bounds.width, height: 1.5).fill()
+        ink(0.24).setFill(); NSRect(x: 0, y: 0, width: bounds.width, height: 2.5).fill()
         (flash ? hot : ink(1)).setFill()
-        NSRect(x: 0, y: 0, width: flash ? bounds.width : bounds.width * min(1, max(0, fill)), height: 1.5).fill()
+        NSRect(x: 0, y: 0, width: flash ? bounds.width : bounds.width * min(1, max(0, fill)), height: 2.5).fill()
     }
 }
 
@@ -867,25 +975,25 @@ final class Scrubber: Flip {
         timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.needsDisplay = true }
     }
     override func draw(_ r: NSRect) {
-        let W = bounds.width, n = now(), trackY: CGFloat = 32
+        let W = bounds.width, n = now(), trackY: CGFloat = 34
         let total = span.e.timeIntervalSince(span.s)
         let p = total > 0 ? CGFloat(min(1, max(0, n.timeIntervalSince(span.s) / total))) : 1
-        ink(0.28).setFill(); pill(NSRect(x: 0, y: trackY, width: W, height: 2), 1).fill()
-        (span.hot ? hot : ink(1)).setFill(); pill(NSRect(x: 0, y: trackY - 0.5, width: max(3, W * p), height: 3), 1.5).fill()
-        let mx = min(W - 1, max(1, W * p))
-        ink(1).setFill(); pill(NSRect(x: mx - 1, y: trackY + 2 - 9, width: 2, height: 15), 1).fill()
+        ink(0.28).setFill(); pill(NSRect(x: 0, y: trackY, width: W, height: 2.5), 1.25).fill()
+        (span.hot ? hot : ink(1)).setFill(); pill(NSRect(x: 0, y: trackY - 0.75, width: max(4, W * p), height: 4), 2).fill()
+        let mx = min(W - 1.5, max(1.5, W * p))
+        ink(1).setFill(); pill(NSRect(x: mx - 1.5, y: trackY + 2 - 10, width: 3, height: 18), 1.5).fill()
 
-        let side = Role(font: rounded(13), color: ink(0.6), lineH: 16)
-        let noteR = Role(font: rounded(13), color: ink(1), lineH: 16)
-        let noteText = span.hot ? "\(dur(min(n, span.e).timeIntervalSince(span.s))) gone"
+        let side = Role(font: rounded(15), color: ink(0.66), lineH: 18)
+        let noteR = Role(font: rounded(15, .semibold), color: ink(1), lineH: 18)
+        let noteText = span.hot ? "\(dur(min(n, span.e).timeIntervalSince(span.s))) past bed"
                                 : "\(dur(ceil(span.e.timeIntervalSince(max(n, span.s)) / 60) * 60)) left"
         let nw = textWidth(noteText, noteR)
         let nx = min(W - nw, max(0, mx - nw / 2))
         let startT = clock("HH:mm", span.s), endT = clock("HH:mm", span.e)
         let sw = textWidth(startT, side), ew = textWidth(endT, side)
-        if nx > sw + 12 { drawLine(attributed(startT, side), x: 0, top: 0, w: sw + 2, lineH: 16) }
-        if nx + nw < W - ew - 12 { drawLine(attributed(endT, side), x: W - ew, top: 0, w: ew + 2, lineH: 16) }
-        drawLine(attributed(noteText, noteR), x: nx, top: 0, w: nw + 2, lineH: 16)
+        if nx > sw + 14 { drawLine(attributed(startT, side), x: 0, top: 0, w: sw + 2, lineH: 18) }
+        if nx + nw < W - ew - 14 { drawLine(attributed(endT, side), x: W - ew, top: 0, w: ew + 2, lineH: 18) }
+        drawLine(attributed(noteText, noteR), x: nx, top: 0, w: nw + 2, lineH: 18)
     }
 }
 
@@ -967,70 +1075,70 @@ final class Overlay: NSObject, NSTextFieldDelegate {
             if mirror != nil || memeFull { root.addSubview(Scrim(frame: root.bounds)) }
 
             // meta, top-left: "Blocked  15:20"; caption, top-right: the photo's name · --by
-            let metaTop = round(m * 0.735)
-            let leadR = Role(font: sans(15, .medium), color: ink(0.72), lineH: 20)
-            let clockR = Role(font: rounded(15), color: ink(0.5), lineH: 20)
+            let metaTop = round(m * 0.72)
+            let leadR = Role(font: sans(17, .semibold), color: ink(0.78), lineH: 22)
+            let clockR = Role(font: rounded(17), color: ink(0.55), lineH: 22)
             let leadText = lead
-            let metaView = Canvas(NSRect(x: m, y: metaTop, width: W / 2, height: 20)) { _ in
+            let metaView = Canvas(NSRect(x: m, y: metaTop, width: W / 2, height: 22)) { _ in
                 var x: CGFloat = 0
                 if !leadText.isEmpty {
-                    drawLine(attributed(leadText, leadR), x: 0, top: 0, w: W / 3, lineH: 20)
-                    x = textWidth(leadText, leadR) + 10
+                    drawLine(attributed(leadText, leadR), x: 0, top: 0, w: W / 3, lineH: 22)
+                    x = textWidth(leadText, leadR) + 12
                 }
-                drawLine(attributed(clock("HH:mm"), clockR), x: x, top: 0, w: 80, lineH: 20)
+                drawLine(attributed(clock("HH:mm"), clockR), x: x, top: 0, w: 90, lineH: 22)
             }
             root.addSubview(metaView)
             let caption = [mirrorCaption, by].filter { !$0.isEmpty }.joined(separator: " · ")
             if !caption.isEmpty {
-                let capR = Role(font: sans(12, .regular), color: ink(0.55), lineH: 16)
-                root.addSubview(Canvas(NSRect(x: W / 2, y: metaTop + 2, width: W / 2 - m, height: 16)) { c in
-                    drawLine(attributed(caption, capR, align: .right), x: 0, top: 0, w: c.bounds.width, lineH: 16)
+                let capR = Role(font: sans(13, .regular), color: ink(0.58), lineH: 18)
+                root.addSubview(Canvas(NSRect(x: W / 2, y: metaTop + 2, width: W / 2 - m, height: 18)) { c in
+                    drawLine(attributed(caption, capR, align: .right), x: 0, top: 0, w: c.bounds.width, lineH: 18)
                 })
             }
 
-            // the stack: h1, body, input. Photo / black: a 700-wide column; meme: the left column.
-            let col: CGFloat = memeFull ? round(W * 0.42) : meme != nil ? W - memeW - 1.6 * m : min(700, W - 2 * m)
-            let hs: CGFloat = meme != nil && !memeFull ? min(96, max(44, round(W * 0.042))) : min(96, max(56, round(W * 0.048)))
-            let h1R = Role(font: sans(hs, .semibold), color: ink(1), kern: -0.036 * hs, lineH: round(0.97 * hs))
-            let bodyR = Role(font: sans(22, .regular), color: ink(0.82), lineH: 29)
+            // the stack: commanding h1, body, input. Photo / black: wide bold column; meme: left column.
+            let col: CGFloat = memeFull ? round(W * 0.46) : meme != nil ? W - memeW - 1.5 * m : min(980, round(W * 0.68))
+            let hs: CGFloat = meme != nil && !memeFull ? min(112, max(54, round(W * 0.052))) : min(136, max(84, round(W * 0.072)))
+            let h1R = Role(font: sans(hs, .bold), color: ink(1), kern: -0.036 * hs, lineH: round(0.96 * hs))
+            let bodyR = Role(font: sans(30, .medium), color: ink(0.90), lineH: 39)
             let h1Lines = balanced(ttl, h1R, col, 3)
             let bodyLines = body.isEmpty ? [] : wrap(body, bodyR, col, 3)
-            let inputW = min(560, col), inputH: CGFloat = 34 + 12 + 1.5
+            let inputW = min(820, col), inputH: CGFloat = 44 + 14 + 2.5
             let h1H = CGFloat(h1Lines.count) * h1R.lineH
-            let bodyH = bodyLines.isEmpty ? 0 : 20 + CGFloat(bodyLines.count) * 29
-            let total = h1H + bodyH + 44 + inputH
-            let bottom = H - (scrub != nil ? 176 : 120)
-            var y = max(m * 1.6, bottom - total)
+            let bodyH = bodyLines.isEmpty ? 0 : 22 + CGFloat(bodyLines.count) * 39
+            let total = h1H + bodyH + 48 + inputH
+            let bottom = H - (scrub != nil ? 196 : 132)
+            var y = max(m * 1.5, bottom - total)
             let oh = overhang(h1R)
-            root.addSubview(Canvas(NSRect(x: m, y: y - oh, width: col + 40, height: h1H + 2 * oh)) { _ in
-                drawLines(h1Lines, h1R, x: 0, top: oh, w: col + 40)
+            root.addSubview(Canvas(NSRect(x: m, y: y - oh, width: col + 48, height: h1H + 2 * oh)) { _ in
+                drawLines(h1Lines, h1R, x: 0, top: oh, w: col + 48)
             })
             y += h1H
             if !bodyLines.isEmpty {
-                y += 20
-                root.addSubview(Canvas(NSRect(x: m, y: y, width: col, height: CGFloat(bodyLines.count) * 29)) { _ in
+                y += 22
+                root.addSubview(Canvas(NSRect(x: m, y: y, width: col, height: CGFloat(bodyLines.count) * 39)) { _ in
                     drawLines(bodyLines, bodyR, x: 0, top: 0, w: col)
                 })
-                y += CGFloat(bodyLines.count) * 29
+                y += CGFloat(bodyLines.count) * 39
             }
-            y += 44
+            y += 48
             let act = Flip(frame: NSRect(x: m, y: y, width: inputW, height: inputH))
             root.addSubview(act)
 
             if let s = scrub {
-                root.addSubview(Scrubber(s, frame: NSRect(x: m, y: H - 72 - 34, width: W - 2 * m, height: 40)))
+                root.addSubview(Scrubber(s, frame: NSRect(x: m, y: H - 76 - 38, width: W - 2 * m, height: 46)))
             }
 
             if i == 0 {
-                field = NSTextField(frame: NSRect(x: -2, y: 0, width: inputW + 4, height: 34))
-                field.font = sans(26, .medium)
+                field = NSTextField(frame: NSRect(x: -2, y: 0, width: inputW + 4, height: 44))
+                field.font = sans(34, .medium)
                 field.textColor = ink(1)
                 field.isBordered = false; field.isBezeled = false; field.drawsBackground = false
                 field.focusRingType = .none
-                field.placeholderAttributedString = NSAttributedString(string: prompt, attributes: [.font: sans(26, .medium), .foregroundColor: ink(0.3)])
+                field.placeholderAttributedString = NSAttributedString(string: prompt, attributes: [.font: sans(34, .medium), .foregroundColor: ink(0.35)])
                 field.delegate = self
                 field.isEditable = wait <= 0
-                underline = Underline(frame: NSRect(x: 0, y: 34 + 12, width: inputW, height: 1.5))
+                underline = Underline(frame: NSRect(x: 0, y: 44 + 14, width: inputW, height: 2.5))
                 act.addSubview(field); act.addSubview(underline)
             }
             w.contentView = root
