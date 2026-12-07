@@ -1,6 +1,6 @@
-// nudge: the notch-grok pop-ups. "Notch line" design, 2 Dec 2026.
+// nudge: notch pop-ups for macOS. "Notch Line" design.
 //
-// A black shape drops out of the notch, shows one line of time and one sentence, and goes back in.
+// A pure-black shape drops out of the notch, shows one line of time and one sentence, and goes back in.
 // Three sizes of one shape:
 //
 //   nudge toast    capsule under the notch. Never takes focus; a click or --secs closes it. Silent unless --sound.
@@ -12,19 +12,15 @@
 //                  [--mark "T[=label]|…"] [--ticks "T[=label]|…"]
 //                  seg !past = the part before now is done work (white 75%); !dead = it died (hollow outline);
 //                  --waste = hot bars over the track and the blocks (minutes wasted), hot labels on a row of their own.
-//                  [--cells wwieeeeeee] --title FACT [--move M | --action M | --msg M] [--secs 600]
+//                  [--cells wwieeeeeee] --title FACT [--move M | --action M | --msg M] [--secs 600] [--by name]
 //   nudge overlay  the Field, full screen, every display. Locked for --wait seconds (the input's underline fills),
-//                  then a commitment of three words or more closes it (→ ../state/commitments.log).
+//                  then a commitment of three words or more closes it (appended to $NOTCH_GROK_HOME/commitments.log).
 //                  --title H1 [--msg BODY] [--lead "Blocked"] [--line S/E[!hot]] [--image photo.jpg] [--by name]
-//   nudge jail     Field, then until --until: whenever --app is frontmost (browsers: the tab matches --url) the
-//                  Field comes back and the app is hidden. "override: <reason>" ends it (→ ../state/overrides.log).
-//                  --app "App" [--url host1|host2] --until <unix> [--wait 30]
-//   any mode:      [--quiet] (capsule at 85%, no sound, fades; jail stays a jail, silent) [--strikes N] (sound only)
+//   any mode:      [--quiet] (capsule at 85%, no sound, fades) [--strikes N] (sound only)
 //                  [--snap out.png --snapafter 1.0] (render to PNG off-screen and quit)
-//   parsed, not drawn (legacy): --rows --stats --action-label --cta --tone --emoji; --meta → capsule trail if ≤18 chars.
 //
 // Times: local ISO (2026-12-01T22:30), unix seconds, or "now". NOW="YYYY-MM-DD HH:MM" fakes the clock (test renders).
-// Kill switch: touch ../state/nudge.off (overlay/jail degrade to a capsule). Callers stop windows by PID.
+// State: $NOTCH_GROK_HOME (default ~/.notch-grok). Kill switch: touch $NOTCH_GROK_HOME/off (everything becomes a capsule).
 // Build: ./build.sh
 import AppKit
 import ImageIO
@@ -103,9 +99,11 @@ let strikes = Int(arg("strikes", "0")) ?? 0
 let quiet = flag("quiet")
 let snapping = !arg("snap").isEmpty
 let animate = !snapping && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-let stateDir = URL(fileURLWithPath: argv[0]).resolvingSymlinksInPath()
-    .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("state")
-if mode != "toast" && FileManager.default.fileExists(atPath: stateDir.appendingPathComponent("nudge.off").path) {
+let stateDir: URL = {
+    if let h = ProcessInfo.processInfo.environment["NOTCH_GROK_HOME"], !h.isEmpty { return URL(fileURLWithPath: h) }
+    return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".notch-grok")
+}()
+if mode != "toast" && FileManager.default.fileExists(atPath: stateDir.appendingPathComponent("off").path) {
     mode = "toast"
 }
 
@@ -174,6 +172,7 @@ let glyph: Glyph? = {
 }()
 
 func appendLog(_ name: String, _ line: String) {
+    try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
     let url = stateDir.appendingPathComponent(name)
     let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
     let text = "\(f.string(from: Date())) \(line.replacingOccurrences(of: "\n", with: " "))\n"
@@ -820,7 +819,9 @@ final class Island: Popup {
         let factR = Role(font: sans(17, .semibold), color: ink(1), kern: -0.25, lineH: 22)
         let moveR = Role(font: sans(13.5, .regular), color: ink(0.62), lineH: 18)
         let factLines = wrap(title, factR, iw, 2)
-        let moveLines = move.isEmpty ? [] : wrap(move, moveR, iw - 22, 3)  // clear of the ⏎
+        let byW = by.isEmpty ? 0 : textWidth(by, Role(font: rounded(10.5), color: ink(0.28), lineH: 14)) + 8
+        let moveW = iw - 22 - byW  // clear of the ⏎ and the by-label
+        let moveLines = move.isEmpty ? [] : wrap(move, moveR, moveW, 3)
         let textTop = y
         y += CGFloat(factLines.count) * 22
         if !moveLines.isEmpty { y += 5 + CGFloat(moveLines.count) * 18 }
@@ -828,10 +829,17 @@ final class Island: Popup {
         let H = y
         content.addSubview(Canvas(NSRect(x: 0, y: 0, width: W, height: H)) { _ in
             drawLines(factLines, factR, x: padX, top: textTop, w: iw)
-            drawLines(moveLines, moveR, x: padX, top: textTop + CGFloat(factLines.count) * 22 + 5, w: iw - 22)
+            drawLines(moveLines, moveR, x: padX, top: textTop + CGFloat(factLines.count) * 22 + 5, w: moveW)
+            var gx = W - 18
             if let g = returnGlyph {
-                g.draw(in: NSRect(x: W - 18 - g.size.width, y: H - 15 - g.size.height, width: g.size.width, height: g.size.height),
+                gx -= g.size.width
+                g.draw(in: NSRect(x: gx, y: H - 15 - g.size.height, width: g.size.width, height: g.size.height),
                        from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            }
+            if !by.isEmpty {  // who wrote the words, at the ⏎'s strength: "Grok 4.7"
+                let byR = Role(font: rounded(10.5), color: ink(0.28), lineH: 14)
+                let bw = textWidth(by, byR)
+                drawLine(attributed(by, byR), x: gx - 8 - bw, top: H - 13 - 14, w: bw + 2, lineH: 14)
             }
         })
         return NSSize(width: W, height: H)
@@ -878,9 +886,9 @@ final class Island: Popup {
     }
 }
 
-// MARK: the Field (overlay / jail)
+// MARK: the Field (overlay)
 
-// --image: the mirror. Decoded once at screen resolution (the source photos are up to 28 MB).
+// --image: a full-bleed photo behind the words. Decoded once at screen resolution.
 func loadImage(_ path: String) -> CGImage? {
     guard !path.isEmpty, let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
     let px = (NSScreen.screens.map { max($0.frame.width, $0.frame.height) * $0.backingScaleFactor }.max() ?? 3000) * 1.12
@@ -889,33 +897,7 @@ func loadImage(_ path: String) -> CGImage? {
     return CGImageSourceCreateThumbnailAtIndex(src, 0, o as CFDictionary)
 }
 
-// A meme (anything under memes/, or a .json sequence there) is set beside the words, never under them:
-//   {"frames": ["close.jpg", "wide.jpg"], "hold": 1.8, "focus": [0.2, 0.8, 3.0]}
-// shows frame 1, then cuts to frame 2 and pulls back from focus (x, y from the top-left, zoom) to the whole picture.
-struct Meme { let frames: [CGImage]; let hold: Double; let focus: (CGFloat, CGFloat, CGFloat)?; var align: [CGFloat] = [] }
-let meme: Meme? = {
-    let path = arg("image")
-    if path.lowercased().hasSuffix(".json") {
-        guard let d = FileManager.default.contents(atPath: path),
-              let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
-              let names = j["frames"] as? [String] else { return nil }
-        let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
-        let frames = names.compactMap { loadImage(dir.appendingPathComponent($0).path) }
-        guard !frames.isEmpty else { return nil }
-        let f = (j["focus"] as? [Double]).flatMap { $0.count == 3 ? (CGFloat($0[0]), CGFloat($0[1]), CGFloat($0[2])) : nil }
-        return Meme(frames: frames, hold: j["hold"] as? Double ?? 1.8, focus: f,
-                    align: (j["align"] as? [Double] ?? []).map { CGFloat($0) })  // per frame: 0 keeps the left, 1 the right
-    }
-    guard path.contains("/memes/"), let img = loadImage(path) else { return nil }
-    return Meme(frames: [img], hold: 0, focus: nil)
-}()
-let mirror: CGImage? = meme == nil && (mode == "overlay" || mode == "jail") ? loadImage(arg("image")) : nil
-// A meme drawn for the screen (close to its shape, dark space left for the words) goes full-bleed like a photo.
-let memeFull: Bool = {
-    guard let mm = meme, let sc = NSScreen.main?.frame else { return false }
-    let sr = sc.width / sc.height
-    return mm.frames.allSatisfy { let r = CGFloat($0.width) / CGFloat($0.height); return max(r / sr, sr / r) < 1.12 }
-}()
+let mirror: CGImage? = mode == "overlay" ? loadImage(arg("image")) : nil
 
 // "beach-house-01.jpg" → "Beach House"
 let mirrorCaption: String = {
@@ -928,7 +910,7 @@ let mirrorCaption: String = {
 final class ImageFill: NSView {
     var img: CGImage { didSet { needsDisplay = true } }
     var fit = false
-    var alignX: CGFloat = 0.5  // where a crop keeps the picture: 1 = its right edge (memes: the wall is on the right)
+    var alignX: CGFloat = 0.5  // where a crop keeps the picture: 0 = its left edge, 1 = its right edge
     init(_ i: CGImage) { img = i; super.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError() }
     override func draw(_ r: NSRect) {
@@ -1036,43 +1018,12 @@ final class Overlay: NSObject, NSTextFieldDelegate {
                 }
             }
 
-            // meme: the picture owns the right side, full height; the words get the left column
-            var memeW: CGFloat = 0
-            if let mm = meme {
-                memeW = memeFull ? 0 : round(W * 0.56)
-                let area = memeFull ? root.bounds : NSRect(x: W - memeW, y: 0, width: memeW, height: H)
-                let box = Flip(frame: area); box.wantsLayer = true; box.layer?.masksToBounds = true
-                let first = mm.frames[0]
-                let iv = ImageFill(first); iv.frame = box.bounds; iv.wantsLayer = true; iv.alignX = mm.align.first ?? 1
-                iv.layerContentsRedrawPolicy = .onSetNeedsDisplay; iv.layerContentsPlacement = .scaleProportionallyToFill
-                // fill the column unless that would crop more than ~20% of the picture
-                let ar = CGFloat(first.width) / CGFloat(first.height), br = area.width / area.height
-                iv.fit = max(ar / br, br / ar) > 1.25
-                box.addSubview(iv); root.addSubview(box)
-                if mm.frames.count > 1 && !snapping || mm.frames.count > 1 && Double(arg("snapafter", "1")) ?? 1 > mm.hold {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + mm.hold) {
-                        iv.img = mm.frames[1]
-                        iv.alignX = mm.align.count > 1 ? mm.align[1] : 1
-                        let r2 = CGFloat(mm.frames[1].width) / CGFloat(mm.frames[1].height)
-                        iv.fit = max(r2 / br, br / r2) > 1.25
-                        guard let (fx, fy, z) = mm.focus else { return }
-                        let b = box.bounds
-                        iv.frame = NSRect(x: b.width / 2 - fx * b.width * z, y: b.height / 2 - fy * b.height * z, width: b.width * z, height: b.height * z)
-                        if snapping || !animate { iv.frame = b; return }
-                        NSAnimationContext.runAnimationGroup { c in
-                            c.duration = 1.3; c.timingFunction = CAMediaTimingFunction(controlPoints: 0.6, 0, 0.2, 1)
-                            iv.animator().frame = b
-                        }
-                    }
-                }
-            }
-            let pictured = mirror != nil || meme != nil
-            if pictured && night {  // a sunlit photo at 23:40 should not light the room
+            if mirror != nil && night {  // a sunlit photo at 23:40 should not light the room
                 let veil = NSView(frame: root.bounds); veil.wantsLayer = true
                 veil.layer?.backgroundColor = NSColor(white: 0, alpha: 0.25).cgColor
                 root.addSubview(veil)
             }
-            if mirror != nil || memeFull { root.addSubview(Scrim(frame: root.bounds)) }
+            if mirror != nil { root.addSubview(Scrim(frame: root.bounds)) }
 
             // meta, top-left: "Blocked  15:20"; caption, top-right: the photo's name · --by
             let metaTop = round(m * 0.72)
@@ -1096,9 +1047,9 @@ final class Overlay: NSObject, NSTextFieldDelegate {
                 })
             }
 
-            // the stack: commanding h1, body, input. Photo / black: wide bold column; meme: left column.
-            let col: CGFloat = memeFull ? round(W * 0.46) : meme != nil ? W - memeW - 1.5 * m : min(980, round(W * 0.68))
-            let hs: CGFloat = meme != nil && !memeFull ? min(112, max(54, round(W * 0.052))) : min(136, max(84, round(W * 0.072)))
+            // the stack: commanding h1, body, input, in one wide bold column.
+            let col: CGFloat = min(980, round(W * 0.68))
+            let hs: CGFloat = min(136, max(84, round(W * 0.072)))
             let h1R = Role(font: sans(hs, .bold), color: ink(1), kern: -0.036 * hs, lineH: round(0.96 * hs))
             let bodyR = Role(font: sans(30, .medium), color: ink(0.90), lineH: 39)
             let h1Lines = balanced(ttl, h1R, col, 3)
@@ -1206,20 +1157,6 @@ final class Overlay: NSObject, NSTextFieldDelegate {
     }
 }
 
-func frontMatches(app: String, urlPattern: String) -> Bool {
-    guard let front = NSWorkspace.shared.frontmostApplication, front.localizedName == app else { return false }
-    if urlPattern.isEmpty { return true }
-    // Browser: only the matching tab counts.
-    let src = "tell application \"\(app)\" to get URL of active tab of front window"
-    var err: NSDictionary?
-    guard let url = NSAppleScript(source: src)?.executeAndReturnError(&err).stringValue else { return false }
-    return urlPattern.split(separator: "|").contains { url.localizedCaseInsensitiveContains($0) }
-}
-
-func hideApp(_ app: String) {
-    NSWorkspace.shared.runningApplications.filter { $0.localizedName == app }.forEach { $0.hide() }
-}
-
 func snap(_ v: NSView?, _ path: String) {
     guard let v = v, !path.isEmpty, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
     v.cacheDisplay(in: v.bounds, to: rep)
@@ -1234,7 +1171,7 @@ app.setActivationPolicy(.accessory)
 var keep: AnyObject?
 let fieldLead: String = !arg("lead").isEmpty ? clean(arg("lead")) : strikes > 0 ? "Strike \(strikes)" : ""
 
-switch quiet && mode != "jail" ? "quiet" : mode {
+switch quiet ? "quiet" : mode {
 case "overlay":
     play("Sosumi")
     let o = Overlay()
@@ -1243,40 +1180,12 @@ case "overlay":
     o.show(wait: Int(arg("wait", "30")) ?? 30, ttl: title, body: msg, prompt: "Next action, in one sentence…")
     keep = o
     DispatchQueue.main.asyncAfter(deadline: .now() + 900) { NSApp.terminate(nil) }  // safety: never stuck >15 min
-case "jail":
-    play("Basso")
-    let jailed = arg("app"), urls = arg("url")
-    let until = Double(arg("until", "0")) ?? 0
-    let untilDate = Date(timeIntervalSince1970: until)
-    let o = Overlay()
-    o.lead = !fieldLead.isEmpty ? fieldLead : "\(jailed) locked"
-    if o.scrub == nil && untilDate > now() { o.scrub = Span(s: now(), e: untilDate, hot: false) }
-    var overridden = false
-    o.onDone = { text in
-        if text.lowercased().hasPrefix("override") {
-            appendLog("overrides.log", "[\(jailed)] \(text)")
-            overridden = true
-            NSApp.terminate(nil)
-        }
-        appendLog("commitments.log", text)
-        hideApp(jailed)
-    }
-    let prompt = "Next action… or \"override: reason\""
-    o.show(wait: Int(arg("wait", "30")) ?? 30, ttl: title, body: msg, prompt: prompt)
-    keep = o
-    Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
-        if overridden || Date().timeIntervalSince1970 >= until { NSApp.terminate(nil) }
-        if !o.visible && frontMatches(app: jailed, urlPattern: urls) {
-            play("Basso")
-            o.show(wait: 10, ttl: "\(jailed) is locked.", body: "Until \(clock("HH:mm", untilDate)). Opening it brings this back.", prompt: prompt)
-        }
-    }
 case "alert":
     play(arg("sound", strikes > 0 ? "Sosumi" : "Glass"))
     let a = Island()
     a.start()
     keep = a
-default:  // toast, and --quiet anything but a jail: the capsule. Silent unless --sound.
+default:  // toast, and --quiet anything: the capsule. Silent unless --sound.
     play(arg("sound"))
     let c = Capsule()
     c.start()
