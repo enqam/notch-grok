@@ -1,21 +1,31 @@
 #!/usr/bin/env python3
-"""notch-grok: call out drift inside planned blocks, in Grok's voice.
+"""notch-grok: a focus watcher that speaks through the notch, in Grok's voice.
 
-    python3 notch_grok.py watch --plan plan.json
-    python3 notch_grok.py spend
+    python3 notch_grok.py --demo                 one sample callout under the notch (live Grok if XAI_API_KEY is set)
+    python3 notch_grok.py watch --plan plan.json watch the frontmost app; call out drift inside planned blocks
+    python3 notch_grok.py spend                  USD spent on xAI today / this month, and the caps
 
-The watcher decides when to speak and writes a plain draft from the facts; Grok (xAI Responses API) rewrites it.
-Guards drop a rewrite that overflows the island or uses a number the facts do not contain. No XAI_API_KEY,
-an error, a failed guard or a spent budget: the plain draft is shown.
+Flow: sample the frontmost app every --every seconds -> inside a planned block, count off-task minutes -> past the
+threshold, write a plain draft from the facts -> Grok rewrites it (xAI Responses API) -> guards check the rewrite
+(shape, every number grounded in the facts) -> nudge draws it as a pure-black island out of the notch. Any failure,
+or a spent budget, falls back to the plain draft. Nothing is ever shown that the facts do not support.
 
-Env: XAI_API_KEY, NOTCH_GROK_MODEL (grok-4.20-0309-non-reasoning), NOTCH_GROK_EFFORT (none),
-     NOTCH_GROK_DAY_USD (0.08), NOTCH_GROK_MONTH_USD (2.50), NOTCH_GROK_HOME (~/.notch-grok)
+Config (environment; flags override):
+    XAI_API_KEY            xAI key. Without it every callout uses the plain draft.
+    NOTCH_GROK_MODEL       grok-4.7 (default) | fast (= grok-4.20-0309-non-reasoning) | any xAI model id
+    NOTCH_GROK_EFFORT      reasoning effort for reasoning models: low (default) | medium | high | none
+    NOTCH_GROK_DAY_USD     hard daily cap, default 0.10
+    NOTCH_GROK_MONTH_USD   hard monthly cap, default 2.00
+    NOTCH_GROK_HOME        state dir (spend ledger, commitments), default ~/.notch-grok
+
+Standard library only. macOS 14+ for the notch UI; the Grok client runs anywhere.
 """
 import argparse
 import datetime as dt
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -26,15 +36,24 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 NUDGE = ROOT / "nudge" / "nudge"
 HOME = Path(os.environ.get("NOTCH_GROK_HOME") or Path.home() / ".notch-grok")
-LEDGER = HOME / "spend.jsonl"  # one line per paid call: time, model, usd, seconds. No text is stored.
+LEDGER = HOME / "spend.jsonl"  # one line per paid call: time, model, ticks, usd, seconds. No text is stored.
 API = "https://api.x.ai/v1/responses"
-# grok-4.7 on low effort (tried first) thought 2-3.7k tokens per callout: 20-40 s and $0.014-0.024 each, garbled lines.
-# The non-reasoning model answers in ~1 s for ~$0.001-0.003 and sounds more like Grok. Effort none = no reasoning field.
-MODEL = os.environ.get("NOTCH_GROK_MODEL", "grok-4.20-0309-non-reasoning")
-EFFORT = os.environ.get("NOTCH_GROK_EFFORT", "none")
-PRICE = (1.25, 0.20, 2.50)  # USD per 1M input / cached input / output tokens, grok-4.20 (docs.x.ai; grok-4.7: 2/0.5/6)
-DAY_USD = float(os.environ.get("NOTCH_GROK_DAY_USD", "0.08"))
-MONTH_USD = float(os.environ.get("NOTCH_GROK_MONTH_USD", "2.50"))
+
+# Model presets, measured on this repo's demo (~2.3k tokens in, 3 options out), 7 Dec 2026:
+#   grok-4.7, effort low                 11-13 s   ~$0.009 per callout     newest flagship, best copy (default)
+#   grok-4.20-0309-non-reasoning (fast)  ~1.3 s    ~$0.0005-0.0008         ~10x faster, ~10-15x cheaper, blunter copy
+# The default caps ($0.10/day, $2/month) buy ~8-10 flagship callouts a day, or well over 100 fast ones.
+# Your own numbers: `python3 notch_grok.py spend`.
+PRESETS = {"fast": "grok-4.20-0309-non-reasoning", "flagship": "grok-4.7"}
+DEFAULT_MODEL = "grok-4.7"
+# List prices in USD ticks (1 tick = 1e-10 USD) per token: input, cached input, output. From GET /v1/language-models.
+# Used only for the pre-flight worst-case check; what a call really cost comes from usage.cost_in_usd_ticks.
+PRICE_TICKS = {
+    "grok-4.7": (20000, 5000, 60000),
+    "grok-4.20-0309-non-reasoning": (12500, 2000, 25000),
+}
+TICK = 1e-10
+MAX_OUT = {True: 1500, False: 400}  # max_output_tokens with / without reasoning
 
 SYSTEM = """You write one pop-up for a focus tool on macOS. The pop-up is a black island under the notch: a time line
 is already drawn above two short lines of text. You write those two lines.
@@ -62,6 +81,22 @@ def log(msg):
 
 # ---------------------------------------------------------------- budget
 
+def resolve_model(name=None):
+    m = name or os.environ.get("NOTCH_GROK_MODEL") or DEFAULT_MODEL
+    return PRESETS.get(m, m)
+
+
+def effort_for(model):
+    if "non-reasoning" in model:
+        return None
+    e = (os.environ.get("NOTCH_GROK_EFFORT") or "low").lower()
+    return None if e in ("", "none", "off") else e
+
+
+def caps():
+    return float(os.environ.get("NOTCH_GROK_DAY_USD", "0.10")), float(os.environ.get("NOTCH_GROK_MONTH_USD", "2.00"))
+
+
 def spent(now=None):
     """-> (USD today, USD this month) from the ledger."""
     now = now or dt.datetime.now()
@@ -78,25 +113,37 @@ def spent(now=None):
     return day, month
 
 
-def record(usage, sec):
-    cached = (usage.get("input_tokens_details") or {}).get("cached_tokens", 0)
-    usd = ((usage.get("input_tokens", 0) - cached) * PRICE[0] + cached * PRICE[1] + usage.get("output_tokens", 0) * PRICE[2]) / 1e6
+def worst_case_usd(model, prompt_chars):
+    """Upper bound for one call: every prompt token uncached (~3.5 chars/token, rounded up) + the full output cap."""
+    pin, _, pout = PRICE_TICKS.get(model, PRICE_TICKS[DEFAULT_MODEL])
+    tokens_in = prompt_chars // 3 + 200
+    return (tokens_in * pin + MAX_OUT[effort_for(model) is not None] * pout) * TICK
+
+
+def record(model, usage, sec):
+    """Book what the call cost. xAI reports it as usage.cost_in_usd_ticks; the price table is only a fallback."""
+    ticks = usage.get("cost_in_usd_ticks")
+    if ticks is None:
+        pin, pcached, pout = PRICE_TICKS.get(model, PRICE_TICKS[DEFAULT_MODEL])
+        cached = (usage.get("input_tokens_details") or {}).get("cached_tokens", 0)
+        ticks = (usage.get("input_tokens", 0) - cached) * pin + cached * pcached + usage.get("output_tokens", 0) * pout
+    usd = ticks * TICK
     HOME.mkdir(parents=True, exist_ok=True)
     with open(LEDGER, "a") as f:
-        f.write(json.dumps({"at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "model": MODEL,
-                            "usd": round(usd, 6), "sec": round(sec, 1)}) + "\n")
+        f.write(json.dumps({"at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "model": model,
+                            "ticks": int(ticks), "usd": round(usd, 6), "sec": round(sec, 1)}) + "\n")
     return usd
 
 
 # ---------------------------------------------------------------- Grok
 
-def grok(user_msg):
+def grok(user_msg, model):
     """-> (title, text, usd, seconds) from the xAI Responses API. Raises on any failure."""
     key = os.environ.get("XAI_API_KEY", "").strip()
     if not key:
         raise RuntimeError("XAI_API_KEY not set")
-    effort = None if EFFORT in ("", "none") else EFFORT
-    body = {"model": MODEL, "max_output_tokens": 1500 if effort else 400, "temperature": 1.0,
+    effort = effort_for(model)
+    body = {"model": model, "max_output_tokens": MAX_OUT[effort is not None], "temperature": 1.0,
             "input": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user_msg}]}
     if effort:
         body["reasoning"] = {"effort": effort}
@@ -108,7 +155,7 @@ def grok(user_msg):
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"xAI HTTP {e.code}: {e.read()[:200].decode(errors='replace')}") from None
     sec = time.time() - t0
-    usd = record(d.get("usage") or {}, sec)  # paid for, whatever the guards say next
+    usd = record(model, d.get("usage") or {}, sec)  # paid for, whatever the guards say next
     out = "".join(c.get("text", "") for o in d.get("output", []) if o.get("type") == "message"
                   for c in o.get("content", []))
     j = json.loads(re.search(r"\{.*\}", out, re.S).group(0))
@@ -129,15 +176,11 @@ def check(facts, draft_title, draft_text, title, text):
         return f"number not in the facts: {', '.join(invented)}"
     return ""
 
-def voice(facts, draft_title, draft_text):
+
+def voice(facts, draft_title, draft_text, model=None):
     """Grok's words for a callout the watcher already decided to show, or the plain draft.
     -> (title, text, by) where by names who wrote the words."""
-    if not os.environ.get("XAI_API_KEY"):
-        return draft_title, draft_text, ""
-    day, month = spent()
-    if day >= DAY_USD or month >= MONTH_USD:
-        log(f"voice: budget reached (${day:.3f} today, ${month:.2f} this month), plain draft")
-        return draft_title, draft_text, ""
+    model = resolve_model(model)
     user_msg = f"""What the watcher saw:
 {facts[-4000:]}
 
@@ -145,17 +188,26 @@ Its plain draft (bland on purpose; take the verdict and the facts, not the words
 {draft_title}. {draft_text}
 
 Write the pop-up from scratch in your own voice."""
+    day, month = spent()
+    cap_day, cap_month = caps()
+    need = worst_case_usd(model, len(SYSTEM) + len(user_msg))
+    if not os.environ.get("XAI_API_KEY"):
+        log("voice: no XAI_API_KEY, plain draft")
+        return draft_title, draft_text, ""
+    if day + need > cap_day or month + need > cap_month:
+        log(f"voice: cap reached (${day:.4f}/{cap_day:.2f} today, ${month:.4f}/{cap_month:.2f} this month), plain draft")
+        return draft_title, draft_text, ""
     try:
-        title, text, usd, sec = grok(user_msg)
+        title, text, usd, sec = grok(user_msg, model)
     except Exception as e:
-        log(f"voice: {MODEL} failed ({type(e).__name__}: {e}), plain draft")
+        log(f"voice: {model} failed ({type(e).__name__}: {e}), plain draft")
         return draft_title, draft_text, ""
     why = check(facts, draft_title, draft_text, title, text)
     if why:
-        log(f"voice: {MODEL} rejected ({why}): {title!r} / {text!r}; plain draft")
+        log(f"voice: {model} rejected ({why}): {title!r} / {text!r}; plain draft")
         return draft_title, draft_text, ""
-    log(f"voice: {MODEL} {sec:.1f}s ${usd:.4f}")
-    return title, text, "Grok " + MODEL.split("-")[1]
+    log(f"voice: {model} {sec:.1f}s ${usd:.4f}")
+    return title, text, "Grok " + model.split("-")[1]
 
 
 # ---------------------------------------------------------------- the notch
@@ -169,7 +221,17 @@ def hm(minutes):
     return f"{minutes}m" if minutes < 60 else f"{minutes // 60}h" if minutes % 60 == 0 else f"{minutes // 60}h {minutes % 60:02d}m"
 
 
-def show(title, text, by, block, wastes, dry=False):
+def ensure_nudge():
+    if NUDGE.exists():
+        return True
+    if not shutil.which("swiftc"):
+        log("nudge is not built and swiftc is missing (xcode-select --install), printing instead")
+        return False
+    log("building nudge (first run only)...")
+    return subprocess.run([str(ROOT / "nudge" / "build.sh")]).returncode == 0
+
+
+def show(title, text, by, block, wastes, snap=None, dry=False):
     """Draw the island: the block as a time line, off-task runs as hot bars, the words under it."""
     start, end, label = block
     args = [str(NUDGE), "alert", "--title", title, "--move", text,
@@ -180,7 +242,9 @@ def show(title, text, by, block, wastes, dry=False):
         args += ["--waste", "|".join(f"{iso(a)}/{iso(b)}={name} {hm((b - a).total_seconds() / 60)}" for a, b, name in wastes)]
     if by:
         args += ["--by", by]
-    if dry or not NUDGE.exists():
+    if snap:
+        args += ["--snap", snap, "--snapafter", "1.2"]
+    if dry or not ensure_nudge():
         print(" ".join(repr(a) if " " in a else a for a in args), flush=True)
         return
     subprocess.run(args)
@@ -273,7 +337,7 @@ def facts_and_draft(block, wastes, now):
 def watch(args):
     plan = load_plan(args.plan)
     samples, last_call, cur = [], 0.0, None
-    log(f"watching; voice {MODEL if os.environ.get('XAI_API_KEY') else 'off (no XAI_API_KEY)'}")
+    log(f"watching; model {resolve_model(args.model)}, caps ${caps()[0]:.2f}/day ${caps()[1]:.2f}/month")
     while True:
         now = dt.datetime.now()
         block = current_block(plan, now)
@@ -286,28 +350,58 @@ def watch(args):
             off = sum((b - a).total_seconds() for a, b, _ in wastes) / 60
             if off >= plan["threshold_min"] and time.time() - last_call > plan["cooldown_min"] * 60 and samples[-1][1]:
                 facts, dt_, dx = facts_and_draft(block, wastes, now)
-                title, text, by = voice(facts, dt_, dx)
+                title, text, by = voice(facts, dt_, dx, args.model)
                 show(title, text, by, block, wastes, dry=args.dry_run)
                 last_call = time.time()
         time.sleep(args.every)
 
 
+# ---------------------------------------------------------------- demo
+
+SAMPLE = ("Twelve minutes of YouTube in Deep work.", "Close it. 1h 10m left, and the draft is not writing itself.")
+
+
+def demo(args):
+    """Zero config: a block that started 50 minutes ago, two off-task runs, one callout under the notch."""
+    now = dt.datetime.now().replace(second=0, microsecond=0)
+    block = (now - dt.timedelta(minutes=50), now + dt.timedelta(minutes=70), "Deep work")
+    wastes = [(now - dt.timedelta(minutes=35), now - dt.timedelta(minutes=23), "YouTube"),
+              (now - dt.timedelta(minutes=9), now - dt.timedelta(minutes=5), "X")]
+    facts, draft_title, draft_text = facts_and_draft(block, wastes, now)
+    print(facts, file=sys.stderr)
+    if os.environ.get("XAI_API_KEY"):
+        title, text, by = voice(facts, draft_title, draft_text, args.model)
+    else:
+        log("demo: no XAI_API_KEY, showing a sample callout (export XAI_API_KEY=... for a live one)")
+        title, text, by = SAMPLE[0], SAMPLE[1], "sample"
+    print(f"{title}\n{text}\n(by {by or 'plain draft'})")
+    show(title, text, by, block, wastes, snap=args.snap, dry=args.dry_run)
+
 
 def spend_report(_args):
     day, month = spent()
-    print(f"today ${day:.4f} of ${DAY_USD:.2f} · this month ${month:.4f} of ${MONTH_USD:.2f} · model {MODEL}")
+    cap_day, cap_month = caps()
+    print(f"today ${day:.4f} of ${cap_day:.2f} · this month ${month:.4f} of ${cap_month:.2f} · "
+          f"model {resolve_model()} · ledger {LEDGER}")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Call out drift from a plan, as pop-ups written by Grok.")
+    ap = argparse.ArgumentParser(description="Focus callouts under the macOS notch, written by Grok.")
+    ap.add_argument("--demo", action="store_true", help="one sample callout, no config needed")
+    ap.add_argument("--model", help="grok-4.7 (default) | fast | any xAI model id (env NOTCH_GROK_MODEL)")
+    ap.add_argument("--snap", help="demo: render the island to this PNG off-screen instead of showing it")
+    ap.add_argument("--dry-run", action="store_true", help="print the nudge command instead of running it")
     sub = ap.add_subparsers(dest="cmd")
     w = sub.add_parser("watch", help="watch the frontmost app against a plan")
     w.add_argument("--plan", required=True)
     w.add_argument("--every", type=int, default=30, help="seconds between samples")
-    w.add_argument("--dry-run", action="store_true", help="print the nudge command instead of running it")
+    w.add_argument("--model", default=argparse.SUPPRESS)
+    w.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS)
     sub.add_parser("spend", help="USD spent on xAI today / this month")
     args = ap.parse_args()
-    if args.cmd == "watch":
+    if args.demo:
+        demo(args)
+    elif args.cmd == "watch":
         watch(args)
     elif args.cmd == "spend":
         spend_report(args)
